@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 
 import pytest
 
 from app import config
-from app.clock import SimClock
+from app.clock import ClockPersistError, SimClock
 from app.engine import Engine
 from app.storage import LeaseStore
 
@@ -37,6 +38,22 @@ class FakeSync:
     def reconcile(self, *, server_id, leases, addresses):
         self._check()
         return self.peer.internal_reconcile(leases, addresses)
+
+
+class _OfflineSync:
+    """单机引擎测试用：任何同步调用都视为链路不可用。"""
+
+    def borrow(self, *, server_id, wanted_ip=None):
+        from app.sync_client import SyncUnavailable
+        raise SyncUnavailable("链路断开（单机测试）")
+
+    def return_address(self, *, ip, server_id):
+        from app.sync_client import SyncUnavailable
+        raise SyncUnavailable("链路断开（单机测试）")
+
+    def reconcile(self, *, server_id, leases, addresses):
+        from app.sync_client import SyncUnavailable
+        raise SyncUnavailable("链路断开（单机测试）")
 
 
 @pytest.fixture
@@ -219,3 +236,120 @@ def test_cross_side_renew_blocked_in_partition_allowed_after_reconnect(pair):
     _run(a.reconcile())
     rn = _run(a.renew("02:00:00:21:00:01"))
     assert rn["ok"] and rn["ip"] == r["ip"]
+
+
+# ---------- 模拟时钟持久化 / 重启恢复 ----------
+
+def test_clock_and_lease_state_survive_restart(tmp_path):
+    """重启（复用同一 SQLite 文件）后时刻、租约剩余时间、可发集合与重启前一致；
+    且重启前已过期的租约不会因时钟重置而重新占用地址。"""
+    db = str(tmp_path / "restart.db")
+
+    def make_engine():
+        store = LeaseStore(db, "A", POOL, OWNED_A)
+        clock = SimClock(
+            load=lambda: store.get_int_kv("sim_now"),
+            persist=lambda value: store.set_kv("sim_now", str(value)),
+        )
+        return Engine(store, clock, _OfflineSync()), store, clock
+
+    eng, store, clock = make_engine()
+    eng.ttl = 120
+    _run(eng.set_link(False))  # 单机重启测试，不依赖对端
+    r = _run(eng.discover("02:00:00:40:00:01"))
+    ip, expires = r["ip"], r["expires_at"]
+    before = eng.pool_snapshot()
+    assert ip not in before["available"]
+
+    # 推进超过一个租期：租约过期，地址回到可发集合
+    clock.advance(200)
+    assert clock.now() == 1_000_200
+    assert not eng._is_active(store.get_lease("02:00:00:40:00:01"))
+    assert ip in eng.pool_snapshot()["available"]
+    sim_now, available, remaining = (
+        clock.now(),
+        list(eng.pool_snapshot()["available"]),
+        eng.pool_snapshot()["leases"][0]["remaining"],
+    )
+
+    # 模拟容器重启：进程重建，但复用同一个 db 文件（同一 Docker 卷）
+    eng2, store2, clock2 = make_engine()
+    eng2.ttl = 120
+    assert clock2.now() == sim_now  # 时刻恢复，没有重置为默认值
+    snap2 = eng2.pool_snapshot()
+    assert snap2["sim_now"] == sim_now
+    assert snap2["available"] == available  # 可发集合一致
+    lease2 = store2.get_lease("02:00:00:40:00:01")
+    assert lease2["expires_at"] == expires
+    assert not eng2._is_active(lease2)  # 已过期租约不会重新占回地址
+    assert snap2["leases"][0]["remaining"] == remaining
+    assert ip in snap2["available"]
+
+
+def test_advance_persist_failure_keeps_last_good_time():
+    """推进写入失败时抛 ClockPersistError，内存时刻保持上一次成功推进的值，服务不中断。"""
+
+    def fail_persist(_value: int) -> None:
+        raise sqlite3.OperationalError("disk I/O error（演练注入）")
+
+    clock = SimClock(load=lambda: None, persist=fail_persist)
+    assert clock.now() == 1_000_000
+    with pytest.raises(ClockPersistError):
+        clock.advance(120)
+    assert clock.now() == 1_000_000  # 仍按上一次成功推进的时刻服务
+    # 后续服务请求照常工作：新租约按旧时刻起算
+    store = LeaseStore(":memory:", "A", POOL, OWNED_A)
+    eng = Engine(store, clock, _OfflineSync())
+    _run(eng.set_link(False))  # 单机测试不推对端
+    eng.ttl = 120
+    r = _run(eng.discover("02:00:00:41:00:01"))
+    assert r["ok"] and r["expires_at"] == 1_000_120
+
+
+# ---------- 借址期间推进时钟 ----------
+
+def test_lease_during_borrow_uses_write_time_after_advance(pair):
+    """借址应答回来前时钟已推进：新租约从推进后的时刻起算，不会刚领到就显示已到期。"""
+    a, b, _ = pair
+    for i in range(5):
+        _run(a.discover(f"02:00:00:50:00:{i:02x}"))
+    assert a.pool_snapshot()["available"] == []
+
+    async def scenario():
+        # 直接驱动借址路径：拿到对端地址后、写租约前推进时钟超过一个租期
+        ip, reason = await a._allocate(None)
+        assert reason is None and ip in OWNED_B
+        a.clock.advance(200)  # TTL=120，推进后若沿用旧时刻起算，租约会立即过期
+        now = a.clock.now()
+        lease = {"mac": "02:00:00:50:00:05", "ip": ip,
+                 "expires_at": now + a.ttl, "server_id": "A", "version": 1}
+        with a.store.lock():
+            a.store.upsert_lease(**lease)
+        return lease
+
+    lease = _run(scenario())
+    assert a._is_active(lease)  # 新租约从推进后的时刻起算，仍然有效
+    assert lease["expires_at"] == a.clock.now() + 120
+    assert lease["ip"] not in a.pool_snapshot()["available"]
+
+
+def test_full_discover_borrow_then_advance_lease_still_active(pair):
+    """端到端语义：借址进行中推进时钟，落库后的租约按写入时刻计算（黑盒验证 HTTP/UDP 共用路径）。"""
+    a, b, _ = pair
+    for i in range(5):
+        _run(a.discover(f"02:00:00:51:00:{i:02x}"))
+
+    original_borrow = a._borrow_from_peer
+
+    async def borrowing_with_advance(wanted_ip=None):
+        ip = await original_borrow(wanted_ip)
+        a.clock.advance(200)  # 借到地址、应答处理期间推进超过一个租期
+        return ip
+
+    a._borrow_from_peer = borrowing_with_advance
+    r = _run(a.discover("02:00:00:51:00:05"))
+    assert r["ok"] and r["ip"] in OWNED_B
+    lease = a.store.get_lease("02:00:00:51:00:05")
+    assert a._is_active(lease)
+    assert r["expires_at"] == a.clock.now() + 120
+    assert lease["ip"] not in a.pool_snapshot()["available"]

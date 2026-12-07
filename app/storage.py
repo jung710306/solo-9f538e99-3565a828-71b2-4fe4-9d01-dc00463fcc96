@@ -41,6 +41,9 @@ class LeaseStore:
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._lock = threading.RLock()
+        # 故障注入开关：仅演练/测试使用，置 True 后所有写事务抛 OperationalError，
+        # 用来验证“推进写入失败时接口报错并继续按上一次成功推进的时刻服务”
+        self.fail_writes = False
         with self._lock:
             self._conn.executescript(_SCHEMA)
             self._seed(pool, owned)
@@ -64,11 +67,23 @@ class LeaseStore:
         row = self._conn.execute("SELECT v FROM kv WHERE k=?", (key,)).fetchone()
         return row["v"] if row else None
 
+    def _check_writable(self) -> None:
+        if self.fail_writes:
+            raise sqlite3.OperationalError("模拟磁盘写入故障（fail_writes 已开启）")
+
     def set_kv(self, key: str, value: str) -> None:
+        self._check_writable()
         self._conn.execute(
             "INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
             (key, value),
         )
+
+    def get_int_kv(self, key: str, default: int | None = None) -> int | None:
+        raw = self.get_kv(key)
+        try:
+            return int(raw) if raw is not None else default
+        except (TypeError, ValueError):
+            return default
 
     # ---- addresses ----
     def list_addresses(self) -> list[dict]:
@@ -80,6 +95,7 @@ class LeaseStore:
         return dict(row) if row else None
 
     def hold_address(self, ip: str, holder: str) -> None:
+        self._check_writable()
         self._conn.execute(
             "INSERT INTO addresses(ip, holder, owner) VALUES(?,?,?) "
             "ON CONFLICT(ip) DO UPDATE SET holder=excluded.holder",
@@ -104,6 +120,7 @@ class LeaseStore:
         return [dict(r) for r in rows]
 
     def upsert_lease(self, mac: str, ip: str, expires_at: int, server_id: str, version: int) -> None:
+        self._check_writable()
         self._conn.execute(
             "INSERT INTO leases(mac, ip, expires_at, server_id, version) VALUES(?,?,?,?,?) "
             "ON CONFLICT(mac) DO UPDATE SET ip=excluded.ip, expires_at=excluded.expires_at, "
@@ -112,6 +129,7 @@ class LeaseStore:
         )
 
     def delete_lease(self, mac: str) -> None:
+        self._check_writable()
         self._conn.execute("DELETE FROM leases WHERE mac=?", (mac,))
 
     def lock(self):

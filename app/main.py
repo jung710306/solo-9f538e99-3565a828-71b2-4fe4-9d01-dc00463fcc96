@@ -10,14 +10,26 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from . import config, dhcp_codec as codec
-from .clock import SimClock
+from .clock import SIM_NOW_KEY, ClockPersistError, SimClock
 from .engine import REASONS, Engine
 from .storage import LeaseStore
 from .sync_client import SyncClient
 from .udp_server import start_udp_server
 
 store = LeaseStore(config.DB_PATH, config.SERVER_ID, config.POOL, config.OWNED)
-clock = SimClock()
+
+
+def _load_sim_now() -> int | None:
+    return store.get_int_kv(SIM_NOW_KEY, None)  # type: ignore[arg-type]
+
+
+def _persist_sim_now(value: int) -> None:
+    # 与租约写入同一个 SQLite、同一把存储锁，保证时刻与租约同卷恢复
+    with store.lock():
+        store.set_kv(SIM_NOW_KEY, str(value))
+
+
+clock = SimClock(load=_load_sim_now, persist=_persist_sim_now)
 sync_client = SyncClient(config.PEER_API)
 engine = Engine(store, clock, sync_client)
 
@@ -194,7 +206,11 @@ async def control_link(req: LinkReq) -> dict:
 
 @app.post("/control/advance", tags=["演练控制"])
 async def control_advance(req: AdvanceReq) -> dict:
-    now = clock.advance(req.seconds)
+    try:
+        now = clock.advance(req.seconds)
+    except ClockPersistError as exc:
+        # 落盘失败：接口报错，内存时刻保持上一次成功推进的值不变
+        raise HTTPException(status_code=500, detail=str(exc))
     engine.log("CLOCK", f"模拟时钟前进 {req.seconds}s -> {now}")
     # 推进后顺手清理过期视图（不删记录，过期记录保留以便审计；状态由 expires_at 判定）
     return {"sim_now": now, "expired_leases": [
@@ -206,6 +222,18 @@ async def control_advance(req: AdvanceReq) -> dict:
 async def control_reconcile() -> dict:
     _check_link()
     return await engine.reconcile()
+
+
+class FaultReq(BaseModel):
+    fail_writes: bool
+
+
+@app.post("/control/fault-injection", include_in_schema=False)
+async def control_fault_injection(req: FaultReq) -> dict:
+    """演练/测试专用：模拟 SQLite 卷写入故障，验证时钟推进失败的容错行为。"""
+    store.fail_writes = req.fail_writes
+    engine.log("FAULT", f"存储写入故障注入: fail_writes={req.fail_writes}")
+    return {"fail_writes": store.fail_writes}
 
 
 @app.get("/control/events", tags=["演练控制"])

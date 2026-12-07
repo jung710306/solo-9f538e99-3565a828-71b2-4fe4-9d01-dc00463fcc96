@@ -167,10 +167,11 @@ class Engine:
 
     async def discover(self, mac: str) -> dict:
         async with self._lock:
-            now = self.clock.now()
             existing = self.store.get_lease(mac)
             if existing and self._is_active(existing):
                 # 已有有效租约：DISCOVER 直接续租该地址（RFC 重新确认语义）
+                # 到期时刻以本端写入租约时的时钟为准（写入前可能刚发生时钟推进）
+                now = self.clock.now()
                 existing["expires_at"] = now + self.ttl
                 existing["version"] += 1
                 existing["server_id"] = self.server_id
@@ -187,6 +188,8 @@ class Engine:
                 return {"ok": False, "ip": None, "expires_at": None, "lease_ttl": None,
                         "reason": reason, "reason_text": REASONS[reason]}
 
+            # 借址应答回来前时钟可能已推进：以本端实际写入时的时刻起算
+            now = self.clock.now()
             lease = {"mac": mac, "ip": ip, "expires_at": now + self.ttl,
                      "server_id": self.server_id, "version": (existing["version"] + 1) if existing else 1}
             with self.store.lock():
@@ -199,7 +202,6 @@ class Engine:
     async def request(self, mac: str, requested_ip: str | None = None) -> dict:
         """REQUEST：校验 DISCOVER 给出的地址 / 携带 requested-ip 的请求。"""
         async with self._lock:
-            now = self.clock.now()
             existing = self.store.get_lease(mac)
             target = requested_ip or (existing["ip"] if existing else None)
             if target is None:
@@ -214,6 +216,8 @@ class Engine:
                 return self._nak("NAK_TAKEN", mac)
 
             if existing and existing["ip"] == target:
+                # 到期时刻以本端写入租约时的时钟为准
+                now = self.clock.now()
                 if not self._is_active(existing):
                     # 过期重新发放：同一地址可再次分配给同一终端
                     existing["expires_at"] = now + self.ttl
@@ -238,6 +242,8 @@ class Engine:
             ip, reason = await self._allocate(target)
             if ip is None:
                 return self._nak(reason, mac)
+            # 借址应答回来前时钟可能已推进：以本端实际写入时的时刻起算
+            now = self.clock.now()
             lease = {"mac": mac, "ip": target, "expires_at": now + self.ttl,
                      "server_id": self.server_id, "version": 1}
             with self.store.lock():
@@ -252,6 +258,7 @@ class Engine:
             lease = self.store.get_lease(mac)
             if lease is None:
                 return self._nak("NAK_UNKNOWN_LEASE", mac)
+            # 到期时刻以本端写入续租租约时的时钟为准
             now = self.clock.now()
             lease["expires_at"] = now + self.ttl
             lease["version"] += 1
